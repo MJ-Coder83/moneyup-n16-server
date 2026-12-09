@@ -736,6 +736,104 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, room, share_url: shareUrl });
     }
 
+    if (action === "matchmake") {
+      if (!playerCode) return sendJson(res, 400, { ok: false, error: "Missing friend_code" });
+      const now = Date.now();
+      const prof = db.profiles[playerCode] || {};
+      if (db.profiles[playerCode]) db.profiles[playerCode].last_seen = now;
+      const pName = String(body.name || prof.name || "PITCHER").slice(0, 16);
+      const pAvatar = String(body.avatar || prof.avatar || "avatar_you");
+
+      // 1. Reuse caller's own waiting matchmaking room if still fresh
+      for (const r of Object.values(db.rooms)) {
+        if (r && r.status === "lobby" && r.host_code === playerCode && r.is_matchmaking && (now - (r.updated_at || 0)) < 120000) {
+          r.updated_at = now;
+          return sendJson(res, 200, { ok: true, matched: false, room: r });
+        }
+      }
+
+      // 2. Pair immediately into oldest fresh waiting public room from another player
+      let candidate = null;
+      for (const r of Object.values(db.rooms)) {
+        if (!r || r.status !== "lobby" || !r.is_public) continue;
+        if (r.host_code === playerCode) continue;
+        if (!Array.isArray(r.players) || r.players.length < 1 || r.players.length >= 2) continue;
+        if ((now - (r.updated_at || 0)) > 120000) continue;
+        if (!candidate || (r.created_at || 0) < (candidate.created_at || 0)) {
+          candidate = r;
+        }
+      }
+
+      if (candidate) {
+        if (!candidate.players.some((p) => p.friend_code === playerCode)) {
+          candidate.players.push({
+            friend_code: playerCode,
+            name: pName,
+            avatar: pAvatar,
+            is_host: false
+          });
+        }
+        candidate.status = "playing";
+        candidate.match_player_count = candidate.players.length;
+        candidate.seq += 1;
+        candidate.events.push({ seq: candidate.seq, type: "match_started", player_code: playerCode, ts: now });
+        candidate.updated_at = now;
+        saveDb();
+        return sendJson(res, 200, { ok: true, matched: true, room: candidate });
+      }
+
+      // 3. Create a fresh waiting matchmaking room
+      const code = generateRoomCode();
+      const rawArena = String(body.arena || "shakespeare_walk").trim().toLowerCase();
+      const cleanArena = ["shakespeare_walk", "milton_court", "classic"].includes(rawArena) ? rawArena : "shakespeare_walk";
+      const rawTod = String(body.time_of_day || "day").trim().toLowerCase();
+      const cleanTod = ["day", "golden", "night"].includes(rawTod) ? rawTod : "day";
+      const rawWeather = String(body.weather || "clear").trim().toLowerCase();
+      const cleanWeather = ["clear", "rain", "icy", "snow"].includes(rawWeather) ? rawWeather : "clear";
+      const mmRoom = {
+        code,
+        host_code: playerCode,
+        status: "lobby",
+        is_public: true,
+        is_matchmaking: true,
+        match_seed: Math.floor(Math.random() * 2147483646) + 1,
+        shot_clock_sec: 20,
+        arena: cleanArena,
+        time_of_day: cleanTod,
+        weather: cleanWeather,
+        weather_physics: body.weather_physics !== false,
+        coin_collision: "physics",
+        total_rounds: 3,
+        throws_per_round: 3,
+        coin_worth: 1.0,
+        currency: String(body.currency || "£"),
+        scoring_mode: "tips",
+        invited_code: "",
+        rules: {
+          valid_throw: true,
+          wall_lean: true,
+          lean_wins_round: true,
+          carry_on_after_leaner: false,
+          dead_on: true,
+          knockout: false,
+          wind_factor: false,
+          wind_strength: 0.5
+        },
+        turn_idx: 0,
+        seq: 0,
+        players: [{ friend_code: playerCode, name: pName, avatar: pAvatar, is_host: true }],
+        live_aim: {},
+        chat_log: [],
+        events: [],
+        accepted_events: {},
+        created_at: now,
+        updated_at: now
+      };
+      db.rooms[code] = mmRoom;
+      saveDb();
+      return sendJson(res, 200, { ok: true, matched: false, room: mmRoom });
+    }
+
     const roomCode = String(body.room_code || "").trim().toUpperCase();
     const room = db.rooms[roomCode];
     if (!room) return sendJson(res, 404, { ok: false, error: "Room " + roomCode + " not found" });
