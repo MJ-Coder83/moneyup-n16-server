@@ -680,6 +680,14 @@ const server = http.createServer(async (req, res) => {
       const inRules = (body.rules && typeof body.rules === "object") ? body.rules : {};
       const rawSc = Number(body.shot_clock_sec ?? 20);
       const cleanSc = [0, 20, 30].includes(rawSc) ? rawSc : 20;
+      const rawArena = String(body.arena || "shakespeare_walk").trim().toLowerCase();
+      const cleanArena = ["shakespeare_walk", "milton_court", "classic"].includes(rawArena) ? rawArena : "shakespeare_walk";
+      const rawTod = String(body.time_of_day || "day").trim().toLowerCase();
+      const cleanTod = ["day", "golden", "night"].includes(rawTod) ? rawTod : "day";
+      const rawWeather = String(body.weather || "clear").trim().toLowerCase();
+      const cleanWeather = ["clear", "rain", "icy", "snow"].includes(rawWeather) ? rawWeather : "clear";
+      const rawColl = String(body.coin_collision || "physics").trim().toLowerCase();
+      const cleanColl = ["physics", "visual"].includes(rawColl) ? rawColl : "physics";
       const room = {
         code,
         host_code: playerCode,
@@ -687,6 +695,11 @@ const server = http.createServer(async (req, res) => {
         is_public: body.is_public !== false,
         match_seed: crypto.randomInt(1, 2147483647),
         shot_clock_sec: cleanSc,
+        arena: cleanArena,
+        time_of_day: cleanTod,
+        weather: cleanWeather,
+        weather_physics: body.weather_physics !== false,
+        coin_collision: cleanColl,
         rematch_count: 0,
         rematch_votes: [],
         round: 1,
@@ -709,6 +722,8 @@ const server = http.createServer(async (req, res) => {
         turn_idx: 0,
         seq: 0,
         players: [{ friend_code: playerCode, name: hostName, avatar: hostAvatar, is_host: true }],
+        live_aim: {},
+        chat_log: [],
         events: [],
         accepted_events: {}, // Durable receipts survive pruning of the replay history.
         created_at: now,
@@ -805,7 +820,23 @@ const server = http.createServer(async (req, res) => {
       };
     };
 
+    const pruneOldTrajBlobs = (evs) => {
+      let kept = 0;
+      for (let i = evs.length - 1; i >= 0; i--) {
+        const d = evs[i];
+        if (d && (d.type === "throw" || d.type === "jingles_result")) {
+          kept += 1;
+          if (kept > 2) {
+            delete d.traj_b64;
+            delete d.floor_positions;
+            delete d.jingles_traj_b64;
+          }
+        }
+      }
+    };
+
     if (action === "throw") {
+      room.live_aim = {};
       room.seq += 1;
       const ev = {
         seq: room.seq,
@@ -814,19 +845,26 @@ const server = http.createServer(async (req, res) => {
         player_code: playerCode,
         player_idx: Number(body.player_idx ?? 0),
         throw_num: Number(body.throw_num || 1),
+        is_tiebreak: Boolean(body.is_tiebreak),
         power: Number(body.power ?? 0.2),
         aim_x: Number(body.aim_x ?? 0.0),
         arc_idx: Number(body.arc_idx ?? 1),
+        coin_rot_x: Number(body.coin_rot_x ?? 0.0),
         dist: Number(body.dist ?? 0.5),
         result: Number(body.result ?? 1),
         hit_wall: Boolean(body.hit_wall),
+        wall_hit_frame: Number.isFinite(Number(body.wall_hit_frame)) ? Math.trunc(Number(body.wall_hit_frame)) : -1,
+        floor_hit_frame: Number.isFinite(Number(body.floor_hit_frame)) ? Math.trunc(Number(body.floor_hit_frame)) : -1,
         final_pos: Array.isArray(body.final_pos) ? body.final_pos : [0, 0.06, 0.5],
         final_rot: Array.isArray(body.final_rot) ? body.final_rot : [0, 0, 0],
         floor_owners: Array.isArray(body.floor_owners) ? body.floor_owners : [],
+        floor_positions: Array.isArray(body.floor_positions) ? body.floor_positions.slice(0, 40) : [],
+        traj_b64: String(body.traj_b64 || "").slice(0, 8192),
         event_id: String(body.event_id || ""),
         ts: Date.now()
       };
       room.events.push(ev);
+      pruneOldTrajBlobs(room.events);
       rememberEvent(ev);
       if (room.events.length > 120) room.events = room.events.slice(-120);
       room.turn_idx = (room.turn_idx + 1) % Math.max(1, room.players.length);
@@ -836,6 +874,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (action === "jingles_call" || action === "jingles_result") {
+      if (action === "jingles_result") room.live_aim = {};
       room.seq += 1;
       const ev = {
         seq: room.seq,
@@ -853,16 +892,69 @@ const server = http.createServer(async (req, res) => {
         flip_spin: Number(body.flip_spin ?? 0.0),
         coin_faces: Array.isArray(body.coin_faces) ? body.coin_faces : [],
         coin_positions: Array.isArray(body.coin_positions) ? body.coin_positions : [],
+        jingles_traj_b64: action === "jingles_result" ? String(body.jingles_traj_b64 || "").slice(0, 12288) : "",
         won: Number(body.won ?? 0),
         result: String(body.result || ""),
         ts: Date.now()
       };
       room.events.push(ev);
+      pruneOldTrajBlobs(room.events);
       rememberEvent(ev);
       if (room.events.length > 120) room.events = room.events.slice(-120);
       room.updated_at = Date.now();
       saveDb();
       return sendJson(res, 200, { ok: true, room, event: ev });
+    }
+
+    if (action === "aim") {
+      if (!room.players.some((p) => p.friend_code === playerCode)) {
+        return sendJson(res, 403, { ok: false, error: "Player is not in this room" });
+      }
+      if (room.status !== "playing") {
+        return sendJson(res, 409, { ok: false, error: "Match is not playing" });
+      }
+      const aimState = {
+        player_code: playerCode,
+        player_idx: Number(body.player_idx ?? 0),
+        phase: String(body.phase || "pitch").trim().slice(0, 16),
+        power: Math.max(0, Math.min(1, Number(body.power ?? 0))),
+        aim_x: Math.max(-1, Math.min(1, Number(body.aim_x ?? 0))),
+        arc_idx: Math.max(0, Math.min(3, Math.trunc(Number(body.arc_idx ?? 1)))),
+        coin_rot_x: Math.max(-7, Math.min(7, Number(body.coin_rot_x ?? 0))),
+        active: Boolean(body.active !== false),
+        ts: Date.now()
+      };
+      room.live_aim = aimState;
+      return sendJson(res, 200, { ok: true, live_aim: aimState });
+    }
+
+    if (action === "chat") {
+      const sender = room.players.find((p) => p.friend_code === playerCode);
+      if (!sender) {
+        return sendJson(res, 403, { ok: false, error: "Player is not in this room" });
+      }
+      const cleanTxt = String(body.text || "").replace(/[\r\n\t]+/g, " ").trim().slice(0, 120);
+      if (!cleanTxt) {
+        return sendJson(res, 400, { ok: false, error: "Chat message cannot be empty" });
+      }
+      room.seq += 1;
+      const chatEv = {
+        seq: room.seq,
+        type: "chat",
+        player_code: playerCode,
+        sender_name: String(sender.name || "Pitcher").trim() || "Pitcher",
+        text: cleanTxt,
+        event_id: String(body.event_id || "").slice(0, 80),
+        ts: Date.now()
+      };
+      room.events.push(chatEv);
+      if (room.events.length > 120) room.events = room.events.slice(-120);
+      if (!Array.isArray(room.chat_log)) room.chat_log = [];
+      room.chat_log.push(chatEv);
+      if (room.chat_log.length > 40) room.chat_log = room.chat_log.slice(-40);
+      room.updated_at = Date.now();
+      saveDb();
+      return sendJson(res, 200, { ok: true, room, event: chatEv });
     }
 
     if (action === "emote") {
@@ -947,6 +1039,7 @@ const server = http.createServer(async (req, res) => {
       room.match_seed = newSeed;
       room.rematch_count = Number(room.rematch_count || 0) + 1;
       room.rematch_votes = [];
+      room.live_aim = {};
       room.round = 1;
       room.turn_idx = 0;
       room.status = "playing";
